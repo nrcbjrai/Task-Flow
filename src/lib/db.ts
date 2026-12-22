@@ -12,8 +12,31 @@ import type {
   WorkspaceSettings,
 } from "./types";
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const DB_PATH = path.join(DATA_DIR, "taskflow.db");
+export const DATA_DIR = path.join(process.cwd(), "data");
+export const DB_PATH = path.join(DATA_DIR, "taskflow.db");
+export const BACKUP_DIR = path.join(DATA_DIR, "backups");
+const MAX_BACKUPS = 12;
+
+export interface BackupFileInfo {
+  filename: string;
+  size: number;
+  created_at: string;
+}
+
+export function isValidBackupFilename(filename: string): boolean {
+  return /^taskflow-[a-zA-Z0-9_-]+\.db$/.test(filename);
+}
+
+export function closeDb(): void {
+  if (globalThis.__taskflowDb) {
+    try {
+      globalThis.__taskflowDb.close();
+    } catch {
+      // ignore close errors
+    }
+    globalThis.__taskflowDb = undefined;
+  }
+}
 
 declare global {
   // eslint-disable-next-line no-var
@@ -423,4 +446,105 @@ export function listIssuesWithSubtasks(db: DatabaseSync): Issue[] {
 export function getIssueById(db: DatabaseSync, id: number): Issue | null {
   const all = listIssuesWithSubtasks(db);
   return all.find((i) => i.id === id) ?? null;
+}
+
+export function listBackups(): BackupFileInfo[] {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+  const files = fs
+    .readdirSync(BACKUP_DIR)
+    .filter((f) => isValidBackupFilename(f));
+
+  return files
+    .map((filename) => {
+      const stat = fs.statSync(path.join(BACKUP_DIR, filename));
+      return {
+        filename,
+        size: stat.size,
+        created_at: stat.mtime.toISOString(),
+      };
+    })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
+export function createBackup(label?: string): BackupFileInfo {
+  const db = getDb();
+  if (!fs.existsSync(BACKUP_DIR)) {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  }
+
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const safeLabel = label
+    ? `-${label.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20)}`
+    : "";
+  const filename = `taskflow-${stamp}${safeLabel}.db`;
+  const targetPath = path.join(BACKUP_DIR, filename);
+
+  // SQLite VACUUM INTO creates a consistent online hot backup safely in WAL mode
+  const escapedPath = targetPath.replace(/'/g, "''");
+  db.exec(`VACUUM INTO '${escapedPath}'`);
+
+  // Prune old backups beyond MAX_BACKUPS
+  const all = listBackups();
+  if (all.length > MAX_BACKUPS) {
+    for (const old of all.slice(MAX_BACKUPS)) {
+      try {
+        fs.unlinkSync(path.join(BACKUP_DIR, old.filename));
+      } catch {
+        // ignore prune error
+      }
+    }
+  }
+
+  const stat = fs.statSync(targetPath);
+  return {
+    filename,
+    size: stat.size,
+    created_at: stat.mtime.toISOString(),
+  };
+}
+
+export function validateSqliteBackupFile(filePath: string): void {
+  const testDb = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const check = testDb.prepare("PRAGMA integrity_check").get() as
+      | { integrity_check?: string }
+      | undefined;
+    if (!check || check.integrity_check !== "ok") {
+      throw new Error("ไฟล์ Backup เสียหายหรือไม่สมบูรณ์ (integrity check failed)");
+    }
+    const tables = testDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+    const names = new Set(tables.map((t) => String(t.name)));
+    if (!names.has("users") || !names.has("issues")) {
+      throw new Error("ไฟล์นี้ไม่ใช่ฐานข้อมูลของ TaskFlow (ไม่พบตาราง users/issues)");
+    }
+  } finally {
+    testDb.close();
+  }
+}
+
+export function restoreBackupFromPath(sourcePath: string): BackupFileInfo {
+  validateSqliteBackupFile(sourcePath);
+
+  // Create a safety backup of the current database before replacing
+  const safetyBackup = createBackup("pre-restore");
+
+  closeDb();
+
+  // Remove WAL/SHM sidecar files before replacing DB
+  for (const suffix of ["-wal", "-shm"]) {
+    const sidecar = `${DB_PATH}${suffix}`;
+    if (fs.existsSync(sidecar)) {
+      fs.unlinkSync(sidecar);
+    }
+  }
+
+  fs.copyFileSync(sourcePath, DB_PATH);
+
+  // Re-open and ensure schema migrations are applied
+  getDb();
+  return safetyBackup;
 }
